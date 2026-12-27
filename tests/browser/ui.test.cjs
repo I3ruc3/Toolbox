@@ -105,6 +105,9 @@ test('energy recalculation removes stale errors on the target field', () => with
 
 for (const width of [320, 375, 640, 768, 1440]) {
   test(`all tools fit a ${width}px viewport`, () => withPage(async page => {
+    const version = page.locator('.logo .app-version');
+    assert.ok(await version.isVisible());
+    assert.match(await version.innerText(), /^v\d+\.\d+\.\d+$/);
     for (const tool of ['energy', 'counter', 'price']) {
       await page.locator(`#tab-${tool}`).click();
       const dimensions = await page.evaluate(() => ({ viewport: innerWidth, content: document.documentElement.scrollWidth }));
@@ -348,7 +351,14 @@ test('pending edit saves one snapshot and retains newer draft fields for retry',
   await fillItem(form, '提交名称', '10');
   await holdPriceLock(page);
   await form.locator('button[type=submit]').click();
+  const cancel = form.locator('[data-action=cancel-edit]');
+  assert.ok(await cancel.isDisabled());
+  await page.evaluate(() => renderPriceList());
+  assert.ok(await cancel.isDisabled());
   await fillItem(form, '继续编辑', '20');
+  page.once('dialog', dialog => dialog.dismiss());
+  await page.locator('[data-action=edit][data-item-id=b]').click();
+  assert.equal(await form.getAttribute('data-item-id'), 'a');
   await releasePriceLock(page);
   await page.waitForFunction(() => JSON.parse(localStorage.getItem('toolbox_price_groups')).revision > 1);
   const item = await page.evaluate(() => JSON.parse(localStorage.getItem('toolbox_price_groups')).groups[0].items[0]);
@@ -715,4 +725,125 @@ test('queued deletion does not steal focus from a newer edit', () => withPage(as
   await page.waitForFunction(() => document.querySelectorAll('.item-card').length === 1);
   assert.equal(await page.locator('.item-edit-form [data-field=name]').evaluate(el => el === document.activeElement), true);
   assert.equal(await page.locator('.item-edit-form [data-field=name]').inputValue(), '继续编辑');
+}));
+
+test('switching items only discards unsaved changes with confirmation', () => withPage(async page => {
+  const editA = page.locator('[data-action=edit][data-item-id=a]');
+  const editB = page.locator('[data-action=edit][data-item-id=b]');
+  const form = page.locator('.item-edit-form');
+  await editA.click();
+  await editB.click();
+  assert.equal(await form.getAttribute('data-item-id'), 'b');
+  await form.locator('[data-field=totalPrice]').fill('30.01');
+  await newGroup(page, '新对比组');
+  const prompts = [];
+  page.on('dialog', dialog => {
+    prompts.push(dialog.message());
+    return prompts.length === 1 ? dialog.dismiss() : dialog.accept();
+  });
+  await editA.click();
+  assert.equal(await form.getAttribute('data-item-id'), 'b');
+  assert.equal(await form.locator('[data-field=totalPrice]').inputValue(), '30.01');
+  await editA.click();
+  assert.equal(await form.getAttribute('data-item-id'), 'a');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /未保存/);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('toolbox_price_groups')).groups[0].items[1].totalPrice), 32.9);
+}));
+
+test('cancelling a failed save clears only the error for this edit', () => withPage(async page => {
+  await page.evaluate(() => Object.defineProperty(navigator, 'locks', {
+    value: { request() { return Promise.reject(new Error('denied')); } },
+  }));
+  await fillItem(page.locator('.group-add-item-form'), '添加失败');
+  await page.locator('.group-add-item-form button[type=submit]').click();
+  const addStatus = page.locator('[data-status-key="g:add"]');
+  await addStatus.waitFor({ state: 'visible' });
+  await page.locator('[data-action=edit][data-item-id=a]').click();
+  await page.locator('.item-edit-form button[type=submit]').click();
+  await page.locator('[data-status-key="g:edit:a"]').waitFor({ state: 'visible' });
+  const cancel = page.locator('[data-action=cancel-edit]');
+  assert.ok(await cancel.isEnabled());
+  await cancel.click();
+  assert.ok(await page.locator('#price-status-banner').isHidden());
+  assert.ok(await addStatus.isVisible());
+  await page.locator('[data-action=edit][data-item-id=a]').click();
+  assert.ok(await page.locator('[data-status-key="g:edit:a"]').isHidden());
+}));
+
+test('remote group deletion retains both the add and edit drafts', () => withPage(async (page, context) => {
+  const other = await context.newPage();
+  await other.goto(url + '/#price');
+  await page.locator('[data-action=edit][data-item-id=a]').click();
+  await page.locator('.item-edit-form [data-field=name]').fill('正在编辑');
+  const add = page.locator('.group-add-item-form');
+  await fillItem(add, '正在添加', '19.90');
+  await add.locator('[data-field=packSize]').fill('3');
+  await add.locator('[data-field=packCount]').fill('4');
+  other.once('dialog', dialog => dialog.accept());
+  await other.locator('[data-action=delete-group]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.conflict-text').length === 2);
+  const drafts = await page.locator('.conflict-text').evaluateAll(nodes => nodes.map(node => node.value));
+  assert.ok(drafts.some(text => text.includes('正在编辑')));
+  assert.ok(drafts.includes('商品名称：正在添加\n单件重量（g）：100\n每套件数：3\n购买套数：4\n总价（元）：19.90'));
+  assert.equal(await page.locator('[data-conflict-action=edit]').count(), 0);
+  assert.equal(await other.locator('.conflict-draft').count(), 0);
+}));
+
+test('a queued add preserves a partial draft when the group disappeared before sync', () => withPage(async page => {
+  const form = page.locator('.group-add-item-form');
+  await fillItem(form, '排队添加');
+  await holdPriceLock(page);
+  await form.locator('button[type=submit]').click();
+  await form.locator('[data-field=totalPrice]').fill('');
+  await page.evaluate(() => localStorage.removeItem('toolbox_price_groups'));
+  await releasePriceLock(page);
+  await page.locator('.conflict-text').waitFor();
+  assert.match(await page.locator('.conflict-text').inputValue(), /排队添加[\s\S]*总价（元）：$/);
+  assert.equal(await page.locator('.group-card').count(), 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem('toolbox_price_groups')), null);
+}));
+
+test('pointer activation enables immediate counting and keyboard tabs keep arrow navigation', () => withPage(async page => {
+  await page.locator('#tab-counter').click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'page-counter');
+  for (const [key, expected] of [['+', '1'], ['ArrowUp', '2'], ['ArrowDown', '1'], ['Space', '2']]) {
+    await page.keyboard.press(key);
+    await page.waitForFunction(value => document.querySelector('#counter-value').textContent === value, expected);
+  }
+  await page.locator('#tab-energy').focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-counter');
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-energy');
+  assert.equal(await page.locator('#counter-value').textContent(), '2');
+}));
+
+test('a failed queued save remains recoverable after switching to a different edit', () => withPage(async page => {
+  await holdPriceLock(page);
+  const editA = page.locator('[data-action=edit][data-item-id=a]');
+  const editB = page.locator('[data-action=edit][data-item-id=b]');
+  const name = page.locator('.item-edit-form [data-field=name]');
+  await editA.click();
+  await name.fill('等待保存的商品');
+  await page.locator('.item-edit-form button[type=submit]').click();
+  await editB.click();
+  await editA.click();
+  assert.equal(await name.inputValue(), '等待保存的商品');
+  await editB.click();
+  await name.fill('另一件商品的新草稿');
+  await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (key === 'toolbox_price_groups') throw new Error('quota');
+      return original.call(this, key, value);
+    };
+  });
+  await releasePriceLock(page);
+  await page.locator('.conflict-text').waitFor();
+  assert.match(await page.locator('.conflict-text').inputValue(), /等待保存的商品/);
+  assert.match(await page.locator('.conflict-message').innerText(), /无法保存/);
+  assert.equal(await name.inputValue(), '另一件商品的新草稿');
+  assert.equal(await storedName(page), fixture.groups[0].items[0].name);
 }));

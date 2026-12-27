@@ -128,7 +128,7 @@ const ToolboxData = (() => {
   }
 
   return {
-    PRICE_STORAGE_KEY, parseNonNegativeFiniteNumber, parsePositiveFiniteNumber, parsePositiveInteger,
+    PRICE_STORAGE_KEY, PRICE_EPSILON, parseNonNegativeFiniteNumber, parsePositiveFiniteNumber, parsePositiveInteger,
     cloneGroups, decodeStoredGroups, calcUnitPrice, computeUnitPrices, findCheapestInGroup,
     hasEditConflict, findStoredItem, hasGroupSnapshotConflict, readPriceGroups, writePriceGroups,
   };

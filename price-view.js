@@ -1,6 +1,6 @@
 // Stateless price templates. The controller owns DOM, focus and draft state.
 const PriceView = (() => {
-  const { computeUnitPrices, findCheapestInGroup } = typeof module !== 'undefined' && module.exports
+  const { PRICE_EPSILON, computeUnitPrices, findCheapestInGroup } = typeof module !== 'undefined' && module.exports
     ? require('./data.js') : ToolboxData;
 
   function escHtml(value) {
@@ -8,10 +8,38 @@ const PriceView = (() => {
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  // Use one precision for the whole group. Seven decimals per 100g resolve
+  // the same differences as the comparison tolerance of 1e-9 per gram.
+  function priceDigits(sortedPrices) {
+    for (let digits = 2; digits < 7; digits++) {
+      let first = null;
+      let label = '';
+      const collision = sortedPrices.some(price => {
+        const next = (price * 100).toFixed(digits);
+        if (Number(next) === 0) return true;
+        if (next !== label) {
+          label = next;
+          first = price;
+        }
+        return price - first >= PRICE_EPSILON;
+      });
+      if (!collision) return digits;
+    }
+    return 7;
+  }
+
+  function formatPrice(value, digits) {
+    const text = value.toFixed(digits);
+    return Number(text) === 0 ? value.toExponential(2) : text;
+  }
+
   // Build the summary + items HTML for a single group. Shared by the full
   // list render and the per-group partial update so they never diverge.
   function renderGroupContent(group, { editingId = null, editingGroupId = null } = {}) {
     const unitPrices = computeUnitPrices(group.items);
+    const prices = unitPrices.map(item => item.up).filter(price => price > 0).sort((a, b) => a - b);
+    const digits = priceDigits(prices);
+    const per100g = price => formatPrice(price * 100, digits);
     const cheapestIds = new Set(findCheapestInGroup(unitPrices));
     const upById = new Map(unitPrices.map(w => [w.id, w.up]));
 
@@ -69,8 +97,8 @@ const PriceView = (() => {
                   <div class="item-spec">${item.unitWeight}g × ${item.packSize}件 × ${item.packCount}套</div>
                 </div>
                 <div class="item-meta">
-                  <div class="item-unit-price-100">${up !== null ? (up * 100).toFixed(2) : '--'} <span>元/100g</span></div>
-                  <div class="item-unit-price">${up !== null ? up.toFixed(4) : '--'} 元/g</div>
+                  <div class="item-unit-price-100">${up !== null ? per100g(up) : '--'} <span>元/100g</span></div>
+                  <div class="item-unit-price">${up !== null ? formatPrice(up, digits + 2) : '--'} 元/g</div>
                   <div class="item-total-price">共 ¥${item.totalPrice.toFixed(2)} · ${Number.isFinite(totalWeight) && totalWeight > 0 ? totalWeight.toFixed(1) : '--'} g</div>
                 </div>
               </div>
@@ -82,17 +110,16 @@ const PriceView = (() => {
           return '<div class="' + cardClass + '">' + body + '</div>';
         }).join('');
 
-    const summaryHtml = group.items.length > 0 ? (() => {
-      const priced = unitPrices.filter(w => w.up !== null && w.up > 0);
-      const cheapestPrice = priced.length > 0 ? Math.min(...priced.map(w => w.up)) : null;
-      const maxPrice = priced.length > 0 ? Math.max(...priced.map(w => w.up)) : null;
-      if (cheapestPrice === null) return '';
-      const range = cheapestPrice === maxPrice ? '¥' + (cheapestPrice * 100).toFixed(2)
-        : '¥' + (cheapestPrice * 100).toFixed(2) + '～¥' + (maxPrice * 100).toFixed(2);
-      const percent = ((maxPrice - cheapestPrice) / maxPrice * 100).toFixed(1);
-      const saving = priced.length > 1 && Number(percent) > 0 ? ' · 最低单价低 ' + percent + '%' : '';
-      return '<div class="group-summary">共 ' + group.items.length + ' 件商品 · 每 100g：' + range + saving + '</div>';
-    })() : '';
+    let summaryHtml = '';
+    if (prices.length) {
+      const min = prices[0];
+      const max = prices.at(-1);
+      const hasRange = max - min >= PRICE_EPSILON;
+      const range = '¥' + per100g(min) + (hasRange ? '～¥' + per100g(max) : '');
+      const percent = ((max - min) / max * 100).toFixed(1);
+      const saving = hasRange && Number(percent) > 0 ? ' · 最低单价比最高单价低 ' + percent + '%' : '';
+      summaryHtml = '<div class="group-summary">共 ' + group.items.length + ' 件商品 · 每 100g：' + range + saving + '</div>';
+    }
 
     return { summaryHtml, itemsHtml };
   }
@@ -152,9 +179,13 @@ const PriceView = (() => {
       const fields = draft.fields;
       const text = '商品名称：' + fields.name + '\n单件重量（g）：' + fields.unitWeight +
         '\n每套件数：' + fields.packSize + '\n购买套数：' + fields.packCount + '\n总价（元）：' + fields.totalPrice;
+      let message = '商品或对比组已删除，未保存的输入已保留。';
+      if (draft.error) message = draft.error + '提交的内容已保留。';
+      else if (draft.itemId === null) message = '对比组已删除，未添加的商品已保留。';
+      else if (draft.hasLatest) message = '商品已更新，未保存的输入已保留。可编辑最新版后重新填写。';
       return `<article class="card conflict-draft" data-draft-id="${draft.id}">
         <h3>${escHtml(draft.groupName)} · ${escHtml(fields.name) || '未命名商品'}</h3>
-        <p class="conflict-message">${draft.hasLatest ? '商品已更新，未保存的输入已保留。可编辑最新版后重新填写。刷新前请复制需要的草稿。' : '商品或对比组已删除，未保存的输入已保留。刷新前请复制需要的草稿。'}</p>
+        <p class="conflict-message">${escHtml(message)}刷新前请复制需要的草稿。</p>
         <textarea id="conflict-text-${draft.id}" class="input conflict-text" readonly rows="5" aria-label="冲突草稿内容">${escHtml(text)}</textarea>
         <div class="conflict-actions">
           <button type="button" class="btn-ghost" data-conflict-action="copy" data-draft-id="${draft.id}">复制草稿</button>

@@ -36,11 +36,11 @@ function setActiveTab(tabId) {
   }
 }
 
-function switchTab(tabId) {
+function switchTab(tabId, focusPanel = false) {
   if (!TAB_IDS.includes(tabId)) return;
   setActiveTab(tabId);
-  const tab = document.getElementById('tab-' + tabId);
-  if (tab) tab.focus({ preventScroll: true });
+  const target = document.getElementById((focusPanel ? 'page-' : 'tab-') + tabId);
+  target?.focus({ preventScroll: true });
   try { localStorage.setItem(ACTIVE_TAB_KEY, tabId); } catch (e) {}
   if (location.hash !== '#' + tabId) {
     history.replaceState(null, '', '#' + tabId);
@@ -66,7 +66,9 @@ function initTabKeyboard() {
   tablist.addEventListener('click', function(e) {
     const btn = e.target.closest('.tab-btn');
     if (!btn) return;
-    switchTab(btn.id.replace('tab-', ''));
+    // Pointer users can count immediately. Keyboard activation keeps tab navigation.
+    const tabId = btn.id.replace('tab-', '');
+    switchTab(tabId, tabId === 'counter' && e.detail > 0);
   });
   tablist.addEventListener('keydown', function(e) {
     const btn = e.target.closest('.tab-btn');
@@ -209,19 +211,29 @@ function clearPriceStatus(targetKey) {
   renderPriceNotices();
 }
 
-function preserveConflictingEdit(fallbackForm) {
-  const form = document.querySelector('.item-edit-form[data-group-id="' + editingGroupId + '"][data-item-id="' + editingId + '"]') || fallbackForm;
+function activeEditForm() {
+  return document.querySelector('.item-edit-form[data-group-id="' + editingGroupId + '"][data-item-id="' + editingId + '"]');
+}
+
+function hasDraftChanges(form, snapshot) {
+  return Array.from(form.querySelectorAll('[data-field]')).some(input =>
+    input.value !== (snapshot?.[input.dataset.field] ?? input.defaultValue) || input.validity.badInput);
+}
+
+function itemFormSnapshot(form, baseItem) {
   const fields = {};
   for (const field of ['name', 'unitWeight', 'packSize', 'packCount', 'totalPrice']) {
-    fields[field] = form?.querySelector('[data-field="' + field + '"]')?.value ?? String(editingBaseItem?.[field] ?? '');
+    fields[field] = form?.querySelector('[data-field="' + field + '"]')?.value ?? String(baseItem?.[field] ?? '');
   }
+  return fields;
+}
+
+function preserveConflictDraft(groupId, itemId, fields, form, groupName, error) {
   const id = uid();
   if (form?.contains?.(document.activeElement)) pendingConflictFocus = id;
-  conflictDrafts.set(id, {
-    id, groupId: editingGroupId, itemId: editingId,
-    groupName: groups.find(g => g.id === editingGroupId)?.name || '未命名组', fields,
-  });
-  showPriceStatus('商品已更新，未保存的输入已保留在冲突草稿中。', { targetKey: 'conflicts' });
+  groupName ||= persistedGroupsSnapshot.find(g => g.id === groupId)?.name || '未命名组';
+  conflictDrafts.set(id, { id, groupId, itemId, groupName, fields, error });
+  showPriceStatus('未保存的输入已保留在冲突草稿中。', { targetKey: 'conflicts' });
 }
 
 function renderConflictDrafts() {
@@ -275,6 +287,14 @@ function applyStoredGroups(state, fallbackForm) {
   // Every path adopting a persisted snapshot must reconcile the active edit,
   // including saves/deletes that read it before its storage event arrives.
   synchronizeEdit(state, fallbackForm);
+  const remainingIds = new Set(state.groups.map(group => group.id));
+  for (const { id } of persistedGroupsSnapshot) {
+    if (remainingIds.has(id)) continue;
+    const form = document.querySelector('.group-add-item-form[data-group-id="' + id + '"]');
+    if (form && hasDraftChanges(form)) preserveConflictDraft(id, null, itemFormSnapshot(form), form);
+    priceNotices.delete(id + ':add');
+    priceNotices.delete(id + ':group');
+  }
   groups = cloneGroups(state.groups);
   groupsRevision = state.revision;
   persistedGroupsSnapshot = cloneGroups(state.groups);
@@ -299,10 +319,9 @@ async function withPriceStorageLock(task, targetKey = 'page') {
 
 function synchronizeEdit(state, fallbackForm) {
   if (editingId !== null && hasEditConflict(editingBaseItem, findStoredItem(state, editingGroupId, editingId))) {
-    preserveConflictingEdit(fallbackForm);
-    editingId = null;
-    editingGroupId = null;
-    editingBaseItem = null;
+    const form = activeEditForm() || fallbackForm;
+    preserveConflictDraft(editingGroupId, editingId, itemFormSnapshot(form, editingBaseItem), form);
+    clearEditingIfMatches(editingGroupId, editingId);
   }
 }
 
@@ -317,7 +336,7 @@ function restorePendingPriceForm(form) {
   const pending = pendingPriceForms.get(priceFormKey(form));
   if (!pending) return;
   pending.forms.add(form);
-  for (const button of form.querySelectorAll('button[type="submit"], input[type="submit"]')) {
+  for (const button of form.querySelectorAll('button[type="submit"], input[type="submit"], [data-action="cancel-edit"]')) {
     if (!pending.buttons.has(button)) pending.buttons.set(button, button.disabled);
     button.disabled = true;
   }
@@ -337,11 +356,6 @@ async function runFormSubmissionOnce(form, task) {
     for (const [button, disabled] of pending.buttons) button.disabled = disabled;
     for (const currentForm of pending.forms) currentForm.removeAttribute('aria-busy');
   }
-}
-
-function itemFormSnapshot(form) {
-  return JSON.stringify(['name', 'unitWeight', 'packSize', 'packCount', 'totalPrice']
-    .map(field => form.querySelector('[data-field="' + field + '"]').value));
 }
 
 async function mutateGroups(mutator, targetKey) {
@@ -458,10 +472,9 @@ async function deleteGroup(groupId) {
     }
     groups = groups.filter(g => g.id !== groupId);
     const saved = saveGroups(targetKey);
-    if (saved && editingGroupId === groupId) {
-      editingId = null;
-      editingGroupId = null;
-      editingBaseItem = null;
+    if (saved) {
+      priceNotices.delete(groupId + ':add');
+      clearEditingIfMatches(groupId, editingId);
     }
     return saved;
   }, targetKey);
@@ -533,6 +546,21 @@ function startEditItem(groupId, itemId) {
   const item = findStoredItem({ groups }, groupId, itemId);
   if (!item) return;
   const previousGroupId = editingGroupId;
+  if (editingId !== null) {
+    const form = activeEditForm();
+    if (editingGroupId === groupId && editingId === itemId) {
+      form?.querySelector('[data-field="name"]').focus();
+      return;
+    }
+    if (form) {
+      const pending = pendingPriceForms.get(priceFormKey(form))?.edit;
+      const saving = pending && !hasEditConflict(pending.baseItem, editingBaseItem);
+      if (hasDraftChanges(form, saving ? pending.fields : null) &&
+          !confirm('当前商品有未保存的修改。确定放弃这些修改并编辑另一件商品吗？')) return;
+      if (saving) pending.detached = true;
+    }
+    clearEditingIfMatches(editingGroupId, editingId);
+  }
   editingGroupId = groupId;
   editingId = itemId;
   editingBaseItem = { ...item };
@@ -542,7 +570,14 @@ function startEditItem(groupId, itemId) {
   }
   const group = groups.find(g => g.id === groupId);
   if (group) renderGroup(group);
-  document.querySelector('.item-edit-form[data-group-id="' + groupId + '"][data-item-id="' + itemId + '"] [data-field="name"]')?.focus();
+  const form = activeEditForm();
+  if (!form) return;
+  const pending = pendingPriceForms.get(priceFormKey(form))?.edit;
+  if (pending?.detached && !hasEditConflict(pending.baseItem, item)) {
+    for (const input of form.querySelectorAll('[data-field]')) input.value = pending.fields[input.dataset.field];
+    pending.detached = false;
+  }
+  form.querySelector('[data-field="name"]').focus();
 }
 
 function focusItemAction(groupId, itemId) {
@@ -557,10 +592,8 @@ function cancelEdit(groupId, itemId) {
   }
   const prevGroupId = editingGroupId;
   const prevItemId = editingId;
-  editingId = null;
-  editingGroupId = null;
-  editingBaseItem = null;
   if (prevGroupId != null) {
+    clearEditingIfMatches(prevGroupId, prevItemId);
     const group = groups.find(g => g.id === prevGroupId);
     if (group) renderGroup(group);
     focusItemAction(prevGroupId, prevItemId);
@@ -572,6 +605,7 @@ function cancelEdit(groupId, itemId) {
 // the write was in flight (the fallback lock path adds a 100ms window).
 function clearEditingIfMatches(groupId, itemId) {
   if (editingGroupId !== groupId || editingId !== itemId) return;
+  priceNotices.delete(groupId + ':edit:' + itemId);
   editingId = null;
   editingGroupId = null;
   editingBaseItem = null;
@@ -585,6 +619,10 @@ async function saveEditItem(form, groupId, itemId) {
 
   const baseItem = editingBaseItem;
   const targetKey = groupId + ':edit:' + itemId;
+  const pending = pendingPriceForms.get(targetKey);
+  if (pending) pending.edit = {
+    baseItem, fields: submittedDraft, groupName: groups.find(group => group.id === groupId)?.name,
+  };
   const saved = await withPriceStorageLock(async () => {
     const latest = readStoredGroups();
     if (!latest.storageError && hasEditConflict(baseItem, findStoredItem(latest, groupId, itemId))) {
@@ -606,8 +644,8 @@ async function saveEditItem(form, groupId, itemId) {
     item.totalPrice = fields.totalPrice;
     const saved = saveGroups(targetKey);
     if (saved && editingGroupId === groupId && editingId === itemId) {
-      const currentForm = document.querySelector('.item-edit-form[data-group-id="' + groupId + '"][data-item-id="' + itemId + '"]');
-      if (currentForm && itemFormSnapshot(currentForm) !== submittedDraft) {
+      const currentForm = activeEditForm();
+      if (currentForm && hasDraftChanges(currentForm, submittedDraft)) {
         // New input belongs to a subsequent edit of the just-saved version.
         editingBaseItem = { ...item };
       } else {
@@ -616,7 +654,17 @@ async function saveEditItem(form, groupId, itemId) {
     }
     return saved;
   }, targetKey);
-  if (!saved) return;
+  if (!saved) {
+    // The user can start another edit while this save waits for the lock.
+    // If its form is gone, keep the submitted values without replacing the new edit.
+    if (pending?.edit.detached) {
+      const error = priceNotices.get(targetKey);
+      priceNotices.delete(targetKey);
+      preserveConflictDraft(groupId, itemId, submittedDraft, null, pending.edit.groupName, error);
+      renderConflictDrafts();
+    }
+    return;
+  }
   // The write may have merged changes to any group before its storage event
   // arrives. Refresh that entire snapshot while retaining unrelated drafts.
   renderPriceList();
@@ -755,7 +803,7 @@ async function handleAddSubmit(form, groupId) {
   if (await addItemToGroup(groupId, formData)) {
     // A synchronization render may have replaced the submitted form.
     const currentForm = document.querySelector('.group-add-item-form[data-group-id="' + groupId + '"]');
-    if (currentForm && itemFormSnapshot(currentForm) === submittedDraft) currentForm.reset();
+    if (currentForm && !hasDraftChanges(currentForm, submittedDraft)) currentForm.reset();
   }
 }
 

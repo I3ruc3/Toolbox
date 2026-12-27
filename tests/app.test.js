@@ -205,7 +205,24 @@ test('price summary compares different pack sizes using prices per 100g', () => 
   ] };
   const { summaryHtml } = renderGroupContent(group);
   assert.match(summaryHtml, /每 100g：¥2\.00～¥10\.00/);
-  assert.match(summaryHtml, /最低单价低 80\.0%/);
-  assert.doesNotMatch(renderGroupContent({ ...group, items: [group.items[0]] }).summaryHtml, /最低单价低|0\.0%/);
-  assert.doesNotMatch(renderGroupContent({ ...group, items: [group.items[0], { ...group.items[0], id: 'c' }] }).summaryHtml, /最低单价低/);
+  assert.match(summaryHtml, /最低单价比最高单价低 80\.0%/);
+  assert.doesNotMatch(renderGroupContent({ ...group, items: [group.items[0]] }).summaryHtml, /最低单价比最高单价低|0\.0%/);
+  assert.doesNotMatch(renderGroupContent({ ...group, items: [group.items[0], { ...group.items[0], id: 'c' }] }).summaryHtml, /最低单价比最高单价低/);
+});
+
+test('nearby prices stay distinguishable across the whole group and its summary', () => {
+  const { renderGroupContent } = require('../price-view.js');
+  const item = { id: 'a', name: '米', unitWeight: 5000, packSize: 1, packCount: 1, totalPrice: 9.9 };
+  const items = [item, { ...item, id: 'b', totalPrice: 10 }];
+  const { summaryHtml, itemsHtml } = renderGroupContent({ items });
+  assert.match(summaryHtml, /¥0\.198～¥0\.200 · 最低单价比最高单价低 1\.0%/);
+  assert.match(itemsHtml, /0\.198 <span>元\/100g/);
+  assert.match(itemsHtml, /0\.00200 元\/g/);
+  assert.equal(itemsHtml.match(/最划算/g).length, 1);
+  const wider = renderGroupContent({ items: [...items, { ...item, id: 'c', totalPrice: 50 }] });
+  assert.match(wider.summaryHtml, /¥0\.198～¥1\.000/);
+  assert.match(wider.itemsHtml, /0\.200 <span>元\/100g/);
+  const tied = renderGroupContent({ items: [item, { ...item, id: 'd', totalPrice: 9.9 + 1e-12 }] });
+  assert.match(tied.summaryHtml, /¥0\.20<\/div>/);
+  assert.equal(tied.itemsHtml.match(/最划算/g).length, 2);
 });
